@@ -4,6 +4,8 @@
 .wrangler/**
 .gitignore
 .assetsignore
+_workers/
+_workers/**
 wrangler.jsonc
 node_modules
 node_modules/**

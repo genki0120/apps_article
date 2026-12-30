@@ -1,0 +1,124 @@
+import { timingSafeEqual } from 'node:crypto';
+
+const route = '/_hooks/tradingview';
+const kinds = new Set(['horizontal', 'trendline', 'weekly-band', 'test']);
+const weekMs = 7 * 24 * 60 * 60 * 1000;
+
+function reply(status, data) {
+  return Response.json(data, {
+    status,
+    headers: {
+      'X-Robots-Tag': 'noindex, nofollow, noarchive',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function authorized(value, secret) {
+  if (typeof value !== 'string' || typeof secret !== 'string' || secret.length < 32) return false;
+  const left = Buffer.from(value);
+  const right = Buffer.from(secret);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+async function readAlert(request) {
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const chunks = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > 4096) return null;
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    return null;
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+function normalize(alert) {
+  if (typeof alert.symbol !== 'string' || !/^[A-Z0-9][A-Z0-9:_.!/-]{0,63}$/i.test(alert.symbol)
+      || !kinds.has(alert.kind) || typeof alert.triggeredAt !== 'string'
+      || !Number.isFinite(Date.parse(alert.triggeredAt))
+      || !['number', 'string'].includes(typeof alert.price)
+      || !Number.isFinite(Number(alert.price)) || Number(alert.price) <= 0) return null;
+  const triggeredAt = Date.parse(alert.triggeredAt);
+  if (triggeredAt < Date.now() - weekMs || triggeredAt > Date.now() + 300_000) return null;
+  return {
+    symbol: alert.symbol.toUpperCase(),
+    kind: alert.kind,
+    triggeredAt: new Date(triggeredAt).toISOString(),
+    price: Number(alert.price),
+  };
+}
+
+export default {
+  async fetch(request, env) {
+    const { pathname } = new URL(request.url);
+    if (pathname !== route && !pathname.startsWith(route + '/')) return env.ASSETS.fetch(request);
+
+    if (pathname === route && request.method === 'POST') {
+      if (!env.TV_WEBHOOK_TOKEN) return reply(503, { error: 'not_configured' });
+      const incoming = await readAlert(request);
+      if (!authorized(incoming?.token, env.TV_WEBHOOK_TOKEN)) return reply(401, { error: 'unauthorized' });
+      const event = normalize(incoming);
+      if (!event) return reply(400, { error: 'invalid_alert' });
+      const inbox = env.TRADINGVIEW_INBOX.getByName('primary');
+      return inbox.fetch('https://inbox/ingest', { method: 'POST', body: JSON.stringify(event) });
+    }
+
+    const ack = pathname.match(/^\/_hooks\/tradingview\/inbox\/([a-f0-9]{64})$/);
+    if ((request.method === 'GET' && pathname === route + '/inbox')
+        || (request.method === 'POST' && ack)) {
+      if (!env.TV_INBOX_TOKEN) return reply(503, { error: 'not_configured' });
+      const authorization = request.headers.get('authorization') ?? '';
+      if (!authorization.startsWith('Bearer ') || !authorized(authorization.slice(7), env.TV_INBOX_TOKEN)) {
+        return reply(401, { error: 'unauthorized' });
+      }
+      const inbox = env.TRADINGVIEW_INBOX.getByName('primary');
+      return inbox.fetch(ack ? 'https://inbox/ack/' + ack[1] : 'https://inbox/pending', {
+        method: request.method,
+      });
+    }
+    return reply(404, { error: 'not_found' });
+  },
+};
+
+export class TradingViewInbox {
+  constructor(ctx) {
+    this.sql = ctx.storage.sql;
+    this.sql.exec('CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, event TEXT NOT NULL, received INTEGER NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0)');
+  }
+
+  async fetch(request) {
+    const { pathname } = new URL(request.url);
+    this.sql.exec('DELETE FROM alerts WHERE received < ?', Date.now() - weekMs);
+    if (pathname === '/ingest') {
+      const event = await request.json();
+      const bytes = new TextEncoder().encode(JSON.stringify(event));
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const id = Buffer.from(digest).toString('hex');
+      const receivedAt = Date.now();
+      const payload = { id, ...event, receivedAt: new Date(receivedAt).toISOString() };
+      const result = this.sql.exec('INSERT OR IGNORE INTO alerts (id, event, received) VALUES (?, ?, ?)', id, JSON.stringify(payload), receivedAt);
+      return result.rowsWritten
+        ? reply(202, { id, status: 'queued' })
+        : reply(200, { id, status: 'duplicate' });
+    }
+    if (pathname === '/pending') {
+      const pending = this.sql.exec('SELECT event FROM alerts WHERE acknowledged = 0 ORDER BY received, id LIMIT 20').toArray();
+      return reply(200, { events: pending.map(({ event }) => JSON.parse(event)) });
+    }
+    if (pathname.startsWith('/ack/')) {
+      this.sql.exec('UPDATE alerts SET acknowledged = 1 WHERE id = ?', pathname.slice(5));
+      return reply(200, { status: 'acknowledged' });
+    }
+    return reply(404, { error: 'not_found' });
+  }
+}
