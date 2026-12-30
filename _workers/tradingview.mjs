@@ -1,6 +1,7 @@
 const route = '/_hooks/tradingview';
 const kinds = new Set(['horizontal', 'trendline', 'weekly-band', 'test']);
 const weekMs = 7 * 24 * 60 * 60 * 1000;
+const cooldownMs = 30 * 60 * 1000;
 
 function reply(status, data) {
   return Response.json(data, {
@@ -67,7 +68,7 @@ function normalize(alert) {
 
 export default {
   async fetch(request, env) {
-    const { pathname } = new URL(request.url);
+    const { pathname, searchParams } = new URL(request.url);
     if (pathname !== route && !pathname.startsWith(route + '/')) return env.ASSETS.fetch(request);
 
     if (pathname === route && request.method === 'POST') {
@@ -89,9 +90,9 @@ export default {
         return reply(401, { error: 'unauthorized' });
       }
       const inbox = env.TRADINGVIEW_INBOX.getByName('primary');
-      return inbox.fetch(ack ? 'https://inbox/ack/' + ack[1] : 'https://inbox/pending', {
-        method: request.method,
-      });
+      const target = ack ? 'https://inbox/ack/' + ack[1]
+        : searchParams.get('dispatch') === '1' ? 'https://inbox/ready' : 'https://inbox/pending';
+      return inbox.fetch(target, { method: request.method });
     }
     return reply(404, { error: 'not_found' });
   },
@@ -112,14 +113,23 @@ export class TradingViewInbox {
       const digest = await crypto.subtle.digest('SHA-256', bytes);
       const id = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
       const receivedAt = Date.now();
-      const payload = { id, ...event, receivedAt: new Date(receivedAt).toISOString() };
+      const previous = this.sql.exec(
+        "SELECT received FROM alerts WHERE json_extract(event, '$.dispatch') = 'eligible' AND received > ? ORDER BY received DESC LIMIT 1",
+        receivedAt - cooldownMs,
+      ).toArray()[0];
+      const dispatch = event.kind === 'test' ? 'test' : previous ? 'suppressed' : 'eligible';
+      const payload = { id, ...event, receivedAt: new Date(receivedAt).toISOString(), dispatch };
       const result = this.sql.exec('INSERT OR IGNORE INTO alerts (id, event, received) VALUES (?, ?, ?)', id, JSON.stringify(payload), receivedAt);
       return result.rowsWritten
-        ? reply(202, { id, status: 'queued' })
+        ? reply(202, { id, status: 'queued', dispatch })
         : reply(200, { id, status: 'duplicate' });
     }
     if (pathname === '/pending') {
       const pending = this.sql.exec('SELECT event FROM alerts WHERE acknowledged = 0 ORDER BY received, id LIMIT 20').toArray();
+      return reply(200, { events: pending.map(({ event }) => JSON.parse(event)) });
+    }
+    if (pathname === '/ready') {
+      const pending = this.sql.exec("SELECT event FROM alerts WHERE acknowledged = 0 AND json_extract(event, '$.dispatch') = 'eligible' ORDER BY received, id LIMIT 20").toArray();
       return reply(200, { events: pending.map(({ event }) => JSON.parse(event)) });
     }
     if (pathname.startsWith('/ack/')) {
