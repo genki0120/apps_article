@@ -6,6 +6,8 @@
 .assetsignore
 _workers/
 _workers/**
+functions/
+functions/**
 wrangler.jsonc
 node_modules
 node_modules/**

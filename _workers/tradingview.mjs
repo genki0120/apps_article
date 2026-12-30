@@ -1,5 +1,3 @@
-import { timingSafeEqual } from 'node:crypto';
-
 const route = '/_hooks/tradingview';
 const kinds = new Set(['horizontal', 'trendline', 'weekly-band', 'test']);
 const weekMs = 7 * 24 * 60 * 60 * 1000;
@@ -14,11 +12,14 @@ function reply(status, data) {
   });
 }
 
-function authorized(value, secret) {
+async function authorized(value, secret) {
   if (typeof value !== 'string' || typeof secret !== 'string' || secret.length < 32) return false;
-  const left = Buffer.from(value);
-  const right = Buffer.from(secret);
-  return left.length === right.length && timingSafeEqual(left, right);
+  const encoder = new TextEncoder();
+  const [left, right] = await Promise.all([value, secret].map(async (text) =>
+    new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)))));
+  let different = 0;
+  for (let i = 0; i < left.length; i++) different |= left[i] ^ right[i];
+  return different === 0;
 }
 
 async function readAlert(request) {
@@ -34,7 +35,13 @@ async function readAlert(request) {
       if (length > 4096) return null;
       chunks.push(value);
     }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     return null;
   } finally {
@@ -64,9 +71,9 @@ export default {
     if (pathname !== route && !pathname.startsWith(route + '/')) return env.ASSETS.fetch(request);
 
     if (pathname === route && request.method === 'POST') {
-      if (!env.TV_WEBHOOK_TOKEN) return reply(503, { error: 'not_configured' });
+      if (!env.TV_WEBHOOK_TOKEN || !env.TRADINGVIEW_INBOX) return reply(503, { error: 'not_configured' });
       const incoming = await readAlert(request);
-      if (!authorized(incoming?.token, env.TV_WEBHOOK_TOKEN)) return reply(401, { error: 'unauthorized' });
+      if (!await authorized(incoming?.token, env.TV_WEBHOOK_TOKEN)) return reply(401, { error: 'unauthorized' });
       const event = normalize(incoming);
       if (!event) return reply(400, { error: 'invalid_alert' });
       const inbox = env.TRADINGVIEW_INBOX.getByName('primary');
@@ -76,9 +83,9 @@ export default {
     const ack = pathname.match(/^\/_hooks\/tradingview\/inbox\/([a-f0-9]{64})$/);
     if ((request.method === 'GET' && pathname === route + '/inbox')
         || (request.method === 'POST' && ack)) {
-      if (!env.TV_INBOX_TOKEN) return reply(503, { error: 'not_configured' });
+      if (!env.TV_INBOX_TOKEN || !env.TRADINGVIEW_INBOX) return reply(503, { error: 'not_configured' });
       const authorization = request.headers.get('authorization') ?? '';
-      if (!authorization.startsWith('Bearer ') || !authorized(authorization.slice(7), env.TV_INBOX_TOKEN)) {
+      if (!authorization.startsWith('Bearer ') || !await authorized(authorization.slice(7), env.TV_INBOX_TOKEN)) {
         return reply(401, { error: 'unauthorized' });
       }
       const inbox = env.TRADINGVIEW_INBOX.getByName('primary');
@@ -103,7 +110,7 @@ export class TradingViewInbox {
       const event = await request.json();
       const bytes = new TextEncoder().encode(JSON.stringify(event));
       const digest = await crypto.subtle.digest('SHA-256', bytes);
-      const id = Buffer.from(digest).toString('hex');
+      const id = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
       const receivedAt = Date.now();
       const payload = { id, ...event, receivedAt: new Date(receivedAt).toISOString() };
       const result = this.sql.exec('INSERT OR IGNORE INTO alerts (id, event, received) VALUES (?, ?, ?)', id, JSON.stringify(payload), receivedAt);
