@@ -72,21 +72,42 @@ function normalize(alert) {
   };
 }
 
+function servePositionForm() {
+  return new Response(positionForm, { headers: {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Robots-Tag': 'noindex, nofollow, noarchive',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+  } });
+}
+
 export default {
   async fetch(request, env) {
     const { pathname, searchParams } = new URL(request.url);
     if (pathname !== route && !pathname.startsWith(route + '/')) return env.ASSETS.fetch(request);
 
     if (pathname === route + '/positions' && request.method === 'GET') {
-      return new Response(positionForm, { headers: {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Robots-Tag': 'noindex, nofollow, noarchive',
-        'Referrer-Policy': 'no-referrer',
-        'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
-      } });
+      return servePositionForm();
     }
     const positionRoot = route + '/positions';
+    const privatePath = pathname.match(/^\/_hooks\/tradingview\/positions\/open\/([a-f0-9]{64})$/);
+    if (privatePath && request.method === 'GET') {
+      if (!env.TRADINGVIEW_INBOX || !await authorized(privatePath[1], env.TV_POSITION_TOKEN)) {
+        return reply(404, { error: 'not_found' });
+      }
+      const headers = new Headers();
+      const cookie = request.headers.get('Cookie');
+      if (cookie) headers.set('Cookie', cookie);
+      const session = await env.TRADINGVIEW_INBOX.getByName('primary').fetch('https://inbox/position-session/direct', {
+        method: 'GET', headers,
+      });
+      if (!session.ok) return reply(503, { error: 'session_unavailable' });
+      const response = servePositionForm();
+      const sessionCookie = session.headers.get('Set-Cookie');
+      if (sessionCookie) response.headers.set('Set-Cookie', sessionCookie);
+      return response;
+    }
     if (pathname === positionRoot + '/api' || pathname.startsWith(positionRoot + '/session/')) {
       if (!env.TRADINGVIEW_INBOX) return reply(503, { error: 'not_configured' });
       const authorization = request.headers.get('authorization') ?? '';

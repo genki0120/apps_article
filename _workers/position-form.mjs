@@ -5,7 +5,7 @@ export default `<!doctype html>
 :root{font:16px system-ui,sans-serif;color:#192d37;background:#edf2f3}body{margin:0}main{max-width:560px;margin:auto;padding:24px 16px 40px}h1{font-size:1.65rem;margin:0 0 18px}h2{font-size:1.1rem;margin:0 0 12px}section{background:white;border:1px solid #dce5e6;border-radius:12px;padding:16px;margin-bottom:14px}label{display:block;margin:10px 0;color:#324852}input,textarea,select,button{font:inherit;padding:10px;box-sizing:border-box;border:1px solid #a9bdc3;border-radius:7px}input,textarea,select{width:100%;margin-top:4px}button{background:#145c55;color:white;border:0;font-weight:600;cursor:pointer}button[disabled]{opacity:.55}button.secondary{color:#21434b;background:#e4eff0}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.trade{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-top:1px solid #edf2f3}.trade small{display:block;color:#49616b}.status{min-height:1.4em;overflow-wrap:anywhere;color:#21434b}fieldset{border:1px solid #dce5e6;border-radius:8px;margin:10px 0;padding:0 10px}[hidden]{display:none!important}
 </style>
 <main><h1>日経225 保有登録</h1>
-<section id="login" hidden><p>初回はセットアップリンクをスマホのブラウザーで開いてください。</p></section>
+<section id="login" hidden><p>専用のフォームURLから開いてください。</p></section>
 <p class="status" id="message" role="status"></p>
 <div id="content" hidden>
 <section><h2 id="state"></h2><div id="positions"></div><button id="flat" type="button" class="secondary" hidden>保有なしを登録</button></section>
@@ -30,7 +30,7 @@ let pending;
 const result = text => { byId('message').textContent = text; };
 function lock(value) { busy = value; document.querySelectorAll('button').forEach(button => button.disabled = value); }
 async function request(payload) {
-  const response = await fetch('./positions/api', {
+  const response = await fetch('/_hooks/tradingview/positions/api', {
     cache: 'no-store', headers: { 'Content-Type': 'application/json' },
     method: payload ? 'POST' : 'GET', body: payload ? JSON.stringify(payload) : undefined,
   });
@@ -120,7 +120,7 @@ form.onsubmit = async event => {
 };
 byId('flat').onclick = () => update({action:'confirm-flat'},'保有なしを登録しました。');
 async function sessionAction(action, payload) {
-  const response = await fetch('./positions/session/' + action, {
+  const response = await fetch('/_hooks/tradingview/positions/session/' + action, {
     method:'POST', cache:'no-store', headers:{'Content-Type':'application/json'},
     body:JSON.stringify(payload ?? {}),
   });
@@ -130,7 +130,7 @@ async function sessionAction(action, payload) {
   }
 }
 byId('logout').onclick = async () => {
-  try { await sessionAction('logout'); location.reload(); }
+  try { await sessionAction('logout'); location.replace('/_hooks/tradingview/positions'); }
   catch (error) { result(error.message); }
 };
 async function initialize() {

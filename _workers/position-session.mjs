@@ -28,16 +28,27 @@ export async function hasPositionSession(sql, token) {
   return sql.exec('SELECT 1 FROM position_sessions WHERE digest = ? AND expires > ?', await digest(token), Date.now()).toArray().length > 0;
 }
 
+function formatSessionCookie(token, maxAge) {
+  return cookieName + '=' + token + '; Path=' + cookiePath
+    + '; Max-Age=' + maxAge + '; Secure; HttpOnly; SameSite=Strict';
+}
+
 function sessionResponse(reply, token, maxAge) {
   const response = reply(200, { ok: true });
-  response.headers.set('Set-Cookie', cookieName + '=' + token + '; Path=' + cookiePath
-    + '; Max-Age=' + maxAge + '; Secure; HttpOnly; SameSite=Strict');
+  response.headers.set('Set-Cookie', formatSessionCookie(token, maxAge));
   return response;
 }
 
 export async function handlePositionSession(request, sql, reply, readJson) {
   const { pathname } = new URL(request.url);
   const now = Date.now();
+  if (pathname === '/position-session/direct' && request.method === 'GET') {
+    if (await hasPositionSession(sql, positionCookie(request))) return reply(200, { ok: true });
+    const token = createToken();
+    sql.exec('DELETE FROM position_sessions WHERE expires <= ?', now);
+    sql.exec('INSERT INTO position_sessions (digest, expires) VALUES (?, ?)', await digest(token), now + sessionTtl);
+    return sessionResponse(reply, token, sessionTtl / 1000);
+  }
   if (request.method !== 'POST') return reply(405, { error: 'method_not_allowed' });
   if (pathname === '/position-session/issue') {
     const key = createToken();
