@@ -2,6 +2,8 @@ const route = '/_hooks/tradingview';
 const kinds = new Set(['horizontal', 'trendline', 'weekly-band', 'test']);
 const weekMs = 7 * 24 * 60 * 60 * 1000;
 const cooldownMs = 30 * 60 * 1000;
+const liveWindowMs = 5 * 60 * 1000;
+const desktopTag = 'desktop-alerts-v1';
 
 function reply(status, data) {
   return Response.json(data, {
@@ -82,7 +84,8 @@ export default {
     }
 
     const ack = pathname.match(/^\/_hooks\/tradingview\/inbox\/([a-f0-9]{64})$/);
-    if ((request.method === 'GET' && pathname === route + '/inbox')
+    const stream = request.method === 'GET' && pathname === route + '/stream';
+    if (stream || (request.method === 'GET' && pathname === route + '/inbox')
         || (request.method === 'POST' && ack)) {
       if (!env.TV_INBOX_TOKEN || !env.TRADINGVIEW_INBOX) return reply(503, { error: 'not_configured' });
       const authorization = request.headers.get('authorization') ?? '';
@@ -90,6 +93,12 @@ export default {
         return reply(401, { error: 'unauthorized' });
       }
       const inbox = env.TRADINGVIEW_INBOX.getByName('primary');
+      if (stream) {
+        if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+          return reply(426, { error: 'websocket_required' });
+        }
+        return inbox.fetch('https://inbox/stream', { headers: { Upgrade: 'websocket' } });
+      }
       const target = ack ? 'https://inbox/ack/' + ack[1]
         : searchParams.get('dispatch') === '1' ? 'https://inbox/ready' : 'https://inbox/pending';
       return inbox.fetch(target, { method: request.method });
@@ -100,12 +109,27 @@ export default {
 
 export class TradingViewInbox {
   constructor(ctx) {
+    this.ctx = ctx;
     this.sql = ctx.storage.sql;
     this.sql.exec('CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, event TEXT NOT NULL, received INTEGER NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0)');
   }
 
   async fetch(request) {
     const { pathname } = new URL(request.url);
+    if (pathname === '/stream') {
+      if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+        return reply(426, { error: 'websocket_required' });
+      }
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, [desktopTag]);
+      const recent = this.sql.exec(
+        "SELECT event FROM alerts WHERE acknowledged = 0 AND received >= ? AND json_extract(event, '$.dispatch') = 'eligible' ORDER BY received, id LIMIT 20",
+        Date.now() - liveWindowMs,
+      ).toArray();
+      server.send(JSON.stringify({ type: 'ready' }));
+      for (const { event } of recent) server.send(JSON.stringify({ type: 'alert', event: JSON.parse(event) }));
+      return new Response(null, { status: 101, webSocket: client });
+    }
     this.sql.exec('DELETE FROM alerts WHERE received < ?', Date.now() - weekMs);
     if (pathname === '/ingest') {
       const event = await request.json();
@@ -120,6 +144,14 @@ export class TradingViewInbox {
       const dispatch = event.kind === 'test' ? 'test' : previous ? 'suppressed' : 'eligible';
       const payload = { id, ...event, receivedAt: new Date(receivedAt).toISOString(), dispatch };
       const result = this.sql.exec('INSERT OR IGNORE INTO alerts (id, event, received) VALUES (?, ?, ?)', id, JSON.stringify(payload), receivedAt);
+      if (result.rowsWritten && dispatch === 'eligible') {
+        const frame = JSON.stringify({ type: 'alert', event: payload });
+        for (const socket of this.ctx.getWebSockets(desktopTag)) {
+          if (socket.readyState === WebSocket.OPEN) {
+            try { socket.send(frame); } catch { /* Reconnect replays recent unacknowledged events. */ }
+          }
+        }
+      }
       return result.rowsWritten
         ? reply(202, { id, status: 'queued', dispatch })
         : reply(200, { id, status: 'duplicate' });
@@ -137,5 +169,10 @@ export class TradingViewInbox {
       return reply(200, { status: 'acknowledged' });
     }
     return reply(404, { error: 'not_found' });
+  }
+
+  webSocketClose(socket, code) {
+    if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) socket.close(code);
+    else socket.close();
   }
 }
