@@ -1,5 +1,6 @@
 import { handlePositions, initializePositions, positionMode } from './positions.mjs';
 import positionForm from './position-form.mjs';
+import { handlePositionSession, hasPositionSession, initializePositionSessions, positionCookie } from './position-session.mjs';
 
 const route = '/_hooks/tradingview';
 const kinds = new Set(['horizontal', 'trendline', 'weekly-band', 'test']);
@@ -85,16 +86,27 @@ export default {
         'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
       } });
     }
-    if (pathname === route + '/positions/api') {
+    const positionRoot = route + '/positions';
+    if (pathname === positionRoot + '/api' || pathname.startsWith(positionRoot + '/session/')) {
       if (!env.TRADINGVIEW_INBOX) return reply(503, { error: 'not_configured' });
       const authorization = request.headers.get('authorization') ?? '';
       const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
       const desktop = await authorized(token, env.TV_INBOX_TOKEN);
-      if (!desktop && !await authorized(token, env.TV_POSITION_TOKEN)) {
-        return reply(401, { error: 'unauthorized' });
+      const action = pathname.slice(positionRoot.length);
+      if (!['/api', '/session/issue', '/session/redeem', '/session/logout'].includes(action)) {
+        return reply(404, { error: 'not_found' });
       }
-      return env.TRADINGVIEW_INBOX.getByName('primary').fetch('https://inbox/positions', {
-        method: request.method, body: request.body, headers: desktop ? { 'x-position-source': 'desktop' } : {},
+      if (action === '/session/issue' && !desktop) return reply(401, { error: 'unauthorized' });
+      if (request.method === 'POST' && !desktop && request.headers.get('Origin') !== new URL(request.url).origin) {
+        return reply(403, { error: 'origin_required' });
+      }
+      const internal = action === '/api' ? '/positions' : '/position-session/' + action.split('/').at(-1);
+      const headers = new Headers();
+      if (desktop) headers.set('x-position-source', 'desktop');
+      const cookie = request.headers.get('Cookie');
+      if (cookie) headers.set('Cookie', cookie);
+      return env.TRADINGVIEW_INBOX.getByName('primary').fetch('https://inbox' + internal, {
+        method: request.method, body: request.body, headers,
       });
     }
 
@@ -137,12 +149,22 @@ export class TradingViewInbox {
     this.ctx = ctx;
     this.sql = ctx.storage.sql;
     initializePositions(this.sql);
+    initializePositionSessions(this.sql);
     this.sql.exec('CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, event TEXT NOT NULL, received INTEGER NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0)');
   }
 
   async fetch(request) {
     const { pathname } = new URL(request.url);
-    if (pathname === '/positions') return handlePositions(request, this.sql, reply, (req) => readAlert(req, 8192));
+    const readPositionJson = req => readAlert(req, 8192);
+    if (pathname.startsWith('/position-session/')) {
+      return handlePositionSession(request, this.sql, reply, readPositionJson);
+    }
+    if (pathname === '/positions') {
+      if (request.headers.get('x-position-source') !== 'desktop' && !await hasPositionSession(this.sql, positionCookie(request))) {
+        return reply(401, { error: 'setup_required' });
+      }
+      return handlePositions(request, this.sql, reply, readPositionJson);
+    }
     if (pathname === '/stream') {
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
         return reply(426, { error: 'websocket_required' });
