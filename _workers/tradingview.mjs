@@ -1,3 +1,6 @@
+import { handlePositions, initializePositions, positionMode } from './positions.mjs';
+import positionForm from './position-form.mjs';
+
 const route = '/_hooks/tradingview';
 const kinds = new Set(['horizontal', 'trendline', 'weekly-band', 'test']);
 const weekMs = 7 * 24 * 60 * 60 * 1000;
@@ -25,7 +28,7 @@ async function authorized(value, secret) {
   return different === 0;
 }
 
-async function readAlert(request) {
+async function readAlert(request, maxBytes = 4096) {
   if (!request.body) return null;
   const reader = request.body.getReader();
   const chunks = [];
@@ -35,7 +38,7 @@ async function readAlert(request) {
       const { done, value } = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > 4096) return null;
+      if (length > maxBytes) return null;
       chunks.push(value);
     }
     const bytes = new Uint8Array(length);
@@ -72,6 +75,28 @@ export default {
   async fetch(request, env) {
     const { pathname, searchParams } = new URL(request.url);
     if (pathname !== route && !pathname.startsWith(route + '/')) return env.ASSETS.fetch(request);
+
+    if (pathname === route + '/positions' && request.method === 'GET') {
+      return new Response(positionForm, { headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Robots-Tag': 'noindex, nofollow, noarchive',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+      } });
+    }
+    if (pathname === route + '/positions/api') {
+      if (!env.TRADINGVIEW_INBOX) return reply(503, { error: 'not_configured' });
+      const authorization = request.headers.get('authorization') ?? '';
+      const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+      const desktop = await authorized(token, env.TV_INBOX_TOKEN);
+      if (!desktop && !await authorized(token, env.TV_POSITION_TOKEN)) {
+        return reply(401, { error: 'unauthorized' });
+      }
+      return env.TRADINGVIEW_INBOX.getByName('primary').fetch('https://inbox/positions', {
+        method: request.method, body: request.body, headers: desktop ? { 'x-position-source': 'desktop' } : {},
+      });
+    }
 
     if (pathname === route && request.method === 'POST') {
       if (!env.TV_WEBHOOK_TOKEN || !env.TRADINGVIEW_INBOX) return reply(503, { error: 'not_configured' });
@@ -111,11 +136,13 @@ export class TradingViewInbox {
   constructor(ctx) {
     this.ctx = ctx;
     this.sql = ctx.storage.sql;
+    initializePositions(this.sql);
     this.sql.exec('CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, event TEXT NOT NULL, received INTEGER NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0)');
   }
 
   async fetch(request) {
     const { pathname } = new URL(request.url);
+    if (pathname === '/positions') return handlePositions(request, this.sql, reply, (req) => readAlert(req, 8192));
     if (pathname === '/stream') {
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
         return reply(426, { error: 'websocket_required' });
@@ -141,7 +168,9 @@ export class TradingViewInbox {
         "SELECT received FROM alerts WHERE json_extract(event, '$.dispatch') = 'eligible' AND received > ? ORDER BY received DESC LIMIT 1",
         receivedAt - cooldownMs,
       ).toArray()[0];
-      const dispatch = event.kind === 'test' ? 'test' : previous ? 'suppressed' : 'eligible';
+      const mode = positionMode(this.sql);
+      const dispatch = event.kind === 'test' ? 'test'
+        : mode !== 'flat' ? 'position_' + mode : previous ? 'suppressed' : 'eligible';
       const payload = { id, ...event, receivedAt: new Date(receivedAt).toISOString(), dispatch };
       const result = this.sql.exec('INSERT OR IGNORE INTO alerts (id, event, received) VALUES (?, ?, ?)', id, JSON.stringify(payload), receivedAt);
       if (result.rowsWritten && dispatch === 'eligible') {
